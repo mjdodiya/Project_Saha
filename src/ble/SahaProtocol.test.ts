@@ -79,4 +79,56 @@ describe('SAHA message protocol', () => {
       'Invalid SAHA message',
     );
   });
+
+  test('rejects invalid timestamps and non-string types', () => {
+    expect(
+      validateMessage({
+        type: 'message',
+        id: 'msg-1',
+        senderId: 'SAHA-1',
+        timestamp: -1,
+        payload: 'Hi',
+      }),
+    ).toBe(false);
+
+    expect(
+      validateMessage({
+        type: 'message',
+        id: 'msg-1',
+        senderId: 'SAHA-1',
+        timestamp: 123.456,
+        payload: 'Hi',
+      }),
+    ).toBe(false);
+
+    expect(
+      validateMessage({
+        type: 'message',
+        id: 'msg-1',
+        senderId: 'SAHA-1',
+        timestamp: NaN,
+        payload: 'Hi',
+      }),
+    ).toBe(false);
+
+    expect(
+      validateMessage({
+        type: 'message',
+        id: 'msg-1',
+        senderId: 'SAHA-1',
+        timestamp: Infinity,
+        payload: 'Hi',
+      }),
+    ).toBe(false);
+
+    expect(
+      validateMessage({
+        type: 'message',
+        id: 'msg-1',
+        senderId: 'SAHA-1',
+        timestamp: 100,
+        payload: 12345, // Not a string
+      }),
+    ).toBe(false);
+  });
 });

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { AppState, Platform } from 'react-native';
 import type {
   Characteristic,
   Device,
@@ -14,6 +15,7 @@ import {
   SAHA_SERVICE_UUID,
   TX_CHARACTERISTIC_UUID,
 } from '@/ble/config';
+import { sahaBackgroundService } from '@/ble/SahaBackgroundService';
 import { sahaBlePeripheral } from '@/ble/SahaBlePeripheral';
 import {
   createChatMessage,
@@ -41,13 +43,14 @@ export function useBleChat(
   const connectionInFlightRef = useRef(false);
   const localNodeIdRef = useRef('UNKNOWN');
   const seenMessageIdsRef = useRef(new Set<string>());
+  const activePeerIdRef = useRef<string | null>(targetDeviceId || null);
 
   const updateConnectionState = useCallback((state: ChatConnectionState) => {
     connectionStateRef.current = state;
     setConnectionState(state);
   }, []);
 
-  // Helper to add a message to chat history state with debugging log
+  // Helper to add a message to chat history state with deduplication
   const addMessage = useCallback(
     ({
       id,
@@ -70,7 +73,7 @@ export function useBleChat(
       seenMessageIdsRef.current.add(id);
 
       console.log(
-        `[SAHA-BLE][CHAT] Adding message to state - Sender: ${senderId}, IsSelf: ${isSelf}, Text: "${content}"`,
+        `[SAHA-BLE][CHAT] Adding message to state - ID: ${id}, Sender: ${senderId}, IsSelf: ${isSelf}`,
       );
       const newMessage: ChatMessage = {
         id,
@@ -87,16 +90,81 @@ export function useBleChat(
     [],
   );
 
+  // Load persisted messages from SQLite for a conversation
+  const loadStoredMessages = useCallback(
+    async (peerId: string) => {
+      if (!sahaBackgroundService.isAvailable()) return;
+      try {
+        const stored = await sahaBackgroundService.getStoredMessages(peerId);
+        if (stored && stored.length > 0) {
+          stored.forEach((msg) => {
+            addMessage({
+              id: msg.id,
+              senderId: msg.senderId,
+              receiverId: msg.receiverId,
+              content: msg.content || msg.text,
+              isSelf: msg.isSelf,
+              status: msg.status,
+              timestamp: msg.timestamp,
+            });
+          });
+        }
+      } catch (err) {
+        console.log('[SAHA-BLE][CHAT] Error loading stored messages:', err);
+      }
+    },
+    [addMessage],
+  );
+
+  // Sync foreground state with native service for notification suppression
+  useEffect(() => {
+    const handleAppStateChange = (nextAppState: string) => {
+      const isForeground = nextAppState === 'active';
+      sahaBackgroundService.setAppForegroundState(
+        isForeground,
+        activePeerIdRef.current,
+      );
+    };
+
+    const sub = AppState.addEventListener('change', handleAppStateChange);
+    sahaBackgroundService.setAppForegroundState(
+      AppState.currentState === 'active',
+      activePeerIdRef.current,
+    );
+
+    return () => {
+      sub.remove();
+      sahaBackgroundService.setAppForegroundState(false, null);
+    };
+  }, []);
+
+  // Update active peer ref and load database history when peer changes
+  useEffect(() => {
+    activePeerIdRef.current = targetDeviceId || null;
+    sahaBackgroundService.setAppForegroundState(
+      AppState.currentState === 'active',
+      targetDeviceId || null,
+    );
+
+    if (targetDeviceId) {
+      void loadStoredMessages(targetDeviceId);
+    }
+  }, [targetDeviceId, loadStoredMessages]);
+
   // Disconnect central session cleanly
   const disconnect = useCallback(async () => {
     connectionAttemptRef.current += 1;
     connectionInFlightRef.current = false;
     console.log('[SAHA-BLE][CENTRAL] Disconnecting BLE chat session...');
+
+    if (sahaBackgroundService.isAvailable()) {
+      await sahaBackgroundService.disconnectCentral();
+    }
+
     if (txSubscriptionRef.current) {
       const subscription = txSubscriptionRef.current;
       txSubscriptionRef.current = null;
       subscription.remove();
-      console.log('[SAHA-BLE][CENTRAL][TX] Unsubscribed from TX notifications');
     }
     if (disconnectSubscriptionRef.current) {
       disconnectSubscriptionRef.current.remove();
@@ -107,9 +175,6 @@ export function useBleChat(
     if (connectedDevice) {
       try {
         await connectedDevice.cancelConnection();
-        console.log(
-          '[SAHA-BLE][CENTRAL] BLE connection cancelled successfully',
-        );
       } catch (err) {
         console.log('[SAHA-BLE][CENTRAL] Disconnect warning/error:', err);
       }
@@ -120,6 +185,13 @@ export function useBleChat(
   // Connect as Central to target peripheral device
   const connectToPeer = useCallback(
     async (deviceId: string, deviceName?: string | null) => {
+      activePeerIdRef.current = deviceId;
+      sahaBackgroundService.setAppForegroundState(
+        AppState.currentState === 'active',
+        deviceId,
+      );
+      void loadStoredMessages(deviceId);
+
       if (connectionInFlightRef.current || connectedDeviceRef.current) {
         return;
       }
@@ -131,14 +203,42 @@ export function useBleChat(
       setPeerIdentity(null);
       setErrorMessage(null);
       updateConnectionState('connecting');
+
       console.log(
-        `[SAHA-BLE][CENTRAL] Initiating BLE connection to peripheral device: ${deviceId}`,
+        `[SAHA-BLE][CENTRAL] Initiating BLE connection to peripheral: ${deviceId}`,
       );
 
+      // On Android, use native foreground Central manager for background resilience
+      // Native Central is the single owner of Central GATT client connections.
+      if (sahaBackgroundService.isAvailable()) {
+        try {
+          const result = await sahaBackgroundService.connectCentral(deviceId);
+          if (result.state === 'connected' || (result.state as string) === 'ready') {
+            updateConnectionState('connected');
+            if (result.peerIdentity) {
+              peerIdentityRef.current = result.peerIdentity;
+              setPeerIdentity(result.peerIdentity);
+            }
+          } else if (result.state === 'error') {
+            setErrorMessage(result.error || 'Connection failed');
+            updateConnectionState('error');
+          }
+          connectionInFlightRef.current = false;
+          return;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Native central connect failed';
+          console.log('[SAHA-BLE][CENTRAL] Native central connect error:', err);
+          setErrorMessage(msg);
+          updateConnectionState('error');
+          connectionInFlightRef.current = false;
+          return;
+        }
+      }
+
+      // Fallback to react-native-ble-plx
       const rawManager = bleManager.getNativeManager();
       if (!rawManager) {
         const err = 'Native BLE manager is unavailable';
-        console.log('[SAHA-BLE][CENTRAL] Error:', err);
         setErrorMessage(err);
         updateConnectionState('error');
         connectionInFlightRef.current = false;
@@ -154,9 +254,6 @@ export function useBleChat(
           return;
         }
         connectedDeviceRef.current = device;
-        console.log(
-          `[SAHA-BLE][CENTRAL] BLE connection established with device: ${deviceId}`,
-        );
 
         try {
           await bleManager.requestMtu(device, SAHA_BLE_CONFIG.requestedMtu);
@@ -165,19 +262,9 @@ export function useBleChat(
         }
 
         updateConnectionState('discovering');
-        console.log(
-          `[SAHA-BLE][CENTRAL] Starting GATT service discovery for device: ${deviceId}`,
-        );
         await device.discoverAllServicesAndCharacteristics();
-        console.log(
-          `[SAHA-BLE][CENTRAL] GATT service discovery completed for device: ${deviceId}`,
-        );
 
-        // Read identity characteristic if available
         try {
-          console.log(
-            `[SAHA-BLE][CENTRAL] Reading Identity characteristic (${IDENTITY_CHARACTERISTIC_UUID})...`,
-          );
           const identityChar: Characteristic =
             await device.readCharacteristicForService(
               SAHA_SERVICE_UUID,
@@ -185,47 +272,27 @@ export function useBleChat(
             );
           if (identityChar.value) {
             const identity = decodeBase64(identityChar.value);
-            console.log(
-              `[SAHA-BLE][CENTRAL] Read identity from peer: "${identity}"`,
-            );
             peerIdentityRef.current = identity;
             setPeerIdentity(identity);
           }
         } catch (readErr) {
-          console.log(
-            '[SAHA-BLE][CENTRAL] Identity characteristic read skipped or failed:',
-            readErr,
-          );
+          console.log('[SAHA-BLE][CENTRAL] Identity characteristic read skipped', readErr);
         }
 
-        // Subscribe to TX characteristic for incoming Peripheral -> Central notifications
-        console.log(
-          `[SAHA-BLE][CENTRAL][TX] Subscribing to TX notifications (${TX_CHARACTERISTIC_UUID})...`,
-        );
         txSubscriptionRef.current?.remove();
         txSubscriptionRef.current = device.monitorCharacteristicForService(
           SAHA_SERVICE_UUID,
           TX_CHARACTERISTIC_UUID,
           (error, characteristic) => {
             if (error) {
-              console.log(
-                '[SAHA-BLE][CENTRAL][TX] Notification subscription error:',
-                error.message,
-              );
+              console.log('[SAHA-BLE][CENTRAL][TX] Notification subscription error:', error.message);
               return;
             }
             if (characteristic?.value) {
-              console.log(
-                '[SAHA-BLE][CENTRAL][TX] Received raw TX notification value (Base64):',
-                characteristic.value,
-              );
               const decodedText = decodeBase64(characteristic.value);
               const protocolMessage = decodeMessage(decodedText);
               if (protocolMessage.type !== 'message') return;
-              console.log(
-                '[SAHA-BLE][CENTRAL][TX] Decoded notification text message:',
-                protocolMessage.payload,
-              );
+
               addMessage({
                 id: protocolMessage.id,
                 senderId: protocolMessage.senderId,
@@ -238,9 +305,6 @@ export function useBleChat(
             }
           },
         );
-        console.log(
-          '[SAHA-BLE][CENTRAL][TX] TX notification subscription active',
-        );
 
         disconnectSubscriptionRef.current?.remove();
         disconnectSubscriptionRef.current = rawManager.onDeviceDisconnected(
@@ -248,11 +312,7 @@ export function useBleChat(
           (error) => {
             if (connectionAttemptRef.current !== attemptId) return;
             connectionInFlightRef.current = false;
-            if (error) {
-              setErrorMessage(`Connection lost: ${error.message}`);
-            } else {
-              setErrorMessage('Connection lost');
-            }
+            setErrorMessage(error ? `Connection lost: ${error.message}` : 'Connection lost');
             connectedDeviceRef.current = null;
             txSubscriptionRef.current?.remove();
             txSubscriptionRef.current = null;
@@ -271,17 +331,8 @@ export function useBleChat(
         }
 
         updateConnectionState('connected');
-        console.log(
-          `[SAHA-BLE][CENTRAL] Chat connection ready with peripheral: ${deviceId}`,
-        );
       } catch (err) {
-        const msg =
-          err instanceof Error
-            ? err.message
-            : 'Failed to connect to BLE device';
-        console.log(
-          `[SAHA-BLE][CENTRAL] BLE Connection failed for ${deviceId}: ${msg}`,
-        );
+        const msg = err instanceof Error ? err.message : 'Failed to connect to BLE device';
         if (connectionAttemptRef.current === attemptId) {
           txSubscriptionRef.current?.remove();
           txSubscriptionRef.current = null;
@@ -292,9 +343,7 @@ export function useBleChat(
           if (failedDevice) {
             try {
               await failedDevice.cancelConnection();
-            } catch {
-              // The connection may already be gone.
-            }
+            } catch {}
           }
           setErrorMessage(msg);
           updateConnectionState('error');
@@ -305,47 +354,51 @@ export function useBleChat(
         }
       }
     },
-    [addMessage, updateConnectionState],
+    [addMessage, updateConnectionState, loadStoredMessages],
   );
 
-  // Handle incoming Peripheral RX write data (Central -> Peripheral)
+  // Single unified listener for all incoming messages (both Central and Peripheral native receive paths)
   useEffect(() => {
-    const dataSub = sahaBlePeripheral.onDataReceived((event) => {
-      // Incoming message written by a Central to our local Peripheral RX characteristic
-      if (event.payload) {
-        console.log(
-          `[SAHA-BLE][PERIPHERAL][RX] Peripheral received RX payload from Central (${event.deviceId}): "${event.payload}"`,
-        );
-        console.log(
-          `[SAHA-BLE][PERIPHERAL][CHAT] Forwarding RX payload to React Native chat state: "${event.payload}"`,
-        );
-        try {
-          const protocolMessage = decodeMessage(event.payload);
-          if (protocolMessage.type !== 'message') return;
-          addMessage({
-            id: protocolMessage.id,
-            senderId:
-              protocolMessage.senderId ||
-              `Central (${event.deviceId.slice(-4)})`,
-            receiverId: localNodeIdRef.current,
-            content: protocolMessage.payload,
-            isSelf: false,
-            status: 'received',
-            timestamp: protocolMessage.timestamp * 1000,
-          });
-        } catch (error) {
-          console.log(
-            '[SAHA-BLE][PERIPHERAL][RX] Invalid protocol message',
-            error,
-          );
+    if (!sahaBackgroundService.isAvailable()) return;
+
+    const messageSub = sahaBackgroundService.onMessageReceived((msg) => {
+      addMessage({
+        id: msg.id,
+        senderId: msg.senderId,
+        receiverId: msg.receiverId || localNodeIdRef.current,
+        content: msg.content || msg.text,
+        isSelf: false,
+        status: 'received',
+        timestamp: msg.timestamp,
+      });
+    });
+
+    const stateSub = sahaBackgroundService.onCentralStateChange((event) => {
+      if (event.state === 'connected' || (event.state as string) === 'ready') {
+        updateConnectionState('connected');
+        if (event.peerIdentity) {
+          peerIdentityRef.current = event.peerIdentity;
+          setPeerIdentity(event.peerIdentity);
         }
+      } else if (event.state === 'connecting') {
+        updateConnectionState('connecting');
+      } else if (event.state === 'discovering' || (event.state as string) === 'configuring') {
+        updateConnectionState('discovering');
+      } else if (event.state === 'error') {
+        updateConnectionState('error');
+        setErrorMessage(event.error || 'Connection error');
+      } else if (event.state === 'disconnected') {
+        updateConnectionState('disconnected');
+        peerIdentityRef.current = null;
+        setPeerIdentity(null);
       }
     });
 
     return () => {
-      dataSub.remove();
+      messageSub.remove();
+      stateSub.remove();
     };
-  }, [addMessage]);
+  }, [addMessage, updateConnectionState]);
 
   useEffect(() => {
     void sahaBlePeripheral.getNodeId().then((nodeId) => {
@@ -365,9 +418,10 @@ export function useBleChat(
 
     return () => {
       if (connectTimer) clearTimeout(connectTimer);
-      void disconnect();
+      // NOTE: We intentionally do NOT call disconnect() on unmount
+      // so the background connection stays active when leaving the screen!
     };
-  }, [targetDeviceId, targetDeviceName, connectToPeer, disconnect]);
+  }, [targetDeviceId, targetDeviceName, connectToPeer]);
 
   // Send message over BLE
   const sendMessage = useCallback(
@@ -383,6 +437,7 @@ export function useBleChat(
       );
       const receiverId =
         peerIdentityRef.current || targetDeviceName || targetDeviceId || 'peer';
+
       const addFailedMessage = (message: string) => {
         setErrorMessage(message);
         addMessage({
@@ -404,42 +459,89 @@ export function useBleChat(
         return false;
       }
 
-      // If connected as Central to target device (Central -> Peripheral via RX write)
+      const serializedMessage = encodeMessage(outgoingMessage);
+
+      // 1. On Android, route exclusively through native Central or Peripheral manager
+      if (sahaBackgroundService.isAvailable()) {
+        const centralSent = await sahaBackgroundService.sendCentralMessage(serializedMessage);
+        if (centralSent) {
+          await sahaBackgroundService.saveMessage({
+            id: outgoingMessage.id,
+            conversationId: receiverId,
+            senderId: outgoingMessage.senderId,
+            receiverId,
+            content: outgoingMessage.payload,
+            text: outgoingMessage.payload,
+            timestamp: outgoingMessage.timestamp * 1000,
+            isSelf: true,
+            status: 'sent',
+          });
+          addMessage({
+            id: outgoingMessage.id,
+            senderId: outgoingMessage.senderId,
+            receiverId,
+            content: outgoingMessage.payload,
+            isSelf: true,
+            status: 'sent',
+            timestamp: outgoingMessage.timestamp * 1000,
+          });
+          return true;
+        }
+
+        // Peripheral Mode: send TX notification to connected Centrals
+        if (sahaBlePeripheral.isAvailable()) {
+          const success = await sahaBlePeripheral.sendNotification(serializedMessage);
+          if (success) {
+            await sahaBackgroundService.saveMessage({
+              id: outgoingMessage.id,
+              conversationId: receiverId,
+              senderId: outgoingMessage.senderId,
+              receiverId,
+              content: outgoingMessage.payload,
+              text: outgoingMessage.payload,
+              timestamp: outgoingMessage.timestamp * 1000,
+              isSelf: true,
+              status: 'sent',
+            });
+            addMessage({
+              id: outgoingMessage.id,
+              senderId: outgoingMessage.senderId,
+              receiverId,
+              content: outgoingMessage.payload,
+              isSelf: true,
+              status: 'sent',
+              timestamp: outgoingMessage.timestamp * 1000,
+            });
+            return true;
+          }
+        }
+
+        addFailedMessage('Failed to send message: no active BLE connection');
+        return false;
+      }
+
+      // 2. Fallback to react-native-ble-plx for non-native / test environments
       if (
         connectedDeviceRef.current &&
         connectionStateRef.current === 'connected'
       ) {
         try {
-          console.log(
-            `[SAHA-BLE][CENTRAL][RX] Central writing text message to RX characteristic (${RX_CHARACTERISTIC_UUID}): "${trimmedText}"`,
-          );
-          const base64Payload = encodeBase64(encodeMessage(outgoingMessage));
+          const base64Payload = encodeBase64(serializedMessage);
           if (base64Payload.length > SAHA_BLE_CONFIG.maxTransportPayloadBytes) {
-            addFailedMessage(
-              'Message is too large for the current BLE payload limit',
-            );
+            addFailedMessage('Message is too large for the current BLE payload limit');
             return false;
           }
-          console.log(
-            `[SAHA-BLE][CENTRAL][RX] Encoded Base64 payload length: ${base64Payload.length}`,
-          );
 
           await connectedDeviceRef.current.writeCharacteristicWithResponseForService(
             SAHA_SERVICE_UUID,
             RX_CHARACTERISTIC_UUID,
             base64Payload,
           );
-          console.log(
-            '[SAHA-BLE][CENTRAL][RX] RX characteristic write completed successfully',
-          );
+
           addMessage({
             id: outgoingMessage.id,
             senderId: outgoingMessage.senderId,
-            receiverId:
-              peerIdentityRef.current ||
-              targetDeviceName ||
-              targetDeviceId ||
-              'peer',
+            receiverId,
             content: outgoingMessage.payload,
             isSelf: true,
             status: 'sent',
@@ -447,62 +549,12 @@ export function useBleChat(
           });
           return true;
         } catch (err) {
-          const msg =
-            err instanceof Error ? err.message : 'Failed to send RX write';
-          console.log(`[SAHA-BLE][CENTRAL][RX] RX write error: ${msg}`);
+          const msg = err instanceof Error ? err.message : 'Failed to send RX write';
           addFailedMessage(`Send failed: ${msg}`);
           return false;
         }
       }
 
-      if (targetDeviceId) {
-        addFailedMessage('No active BLE connection to send message');
-        return false;
-      }
-
-      // Fallback or Peripheral Mode: send TX notification to connected Centrals (Peripheral -> Central via TX notification)
-      if (sahaBlePeripheral.isAvailable()) {
-        console.log(
-          `[SAHA-BLE][PERIPHERAL][TX] Peripheral sending TX notification to connected Centrals: "${trimmedText}"`,
-        );
-        const encodedMessage = encodeMessage(outgoingMessage);
-        const encodedPayload = encodeBase64(encodedMessage);
-        if (encodedPayload.length > SAHA_BLE_CONFIG.maxTransportPayloadBytes) {
-          addFailedMessage(
-            'Message is too large for the current BLE payload limit',
-          );
-          return false;
-        }
-        const success =
-          await sahaBlePeripheral.sendNotification(encodedMessage);
-        if (success) {
-          console.log(
-            '[SAHA-BLE][PERIPHERAL][TX] TX notification delivered successfully',
-          );
-          addMessage({
-            id: outgoingMessage.id,
-            senderId: outgoingMessage.senderId,
-            receiverId: targetDeviceId || 'connected-peer',
-            content: outgoingMessage.payload,
-            isSelf: true,
-            status: 'sent',
-            timestamp: outgoingMessage.timestamp * 1000,
-          });
-          return true;
-        } else {
-          console.log(
-            '[SAHA-BLE][PERIPHERAL][TX] Failed to send TX notification (no connected Central)',
-          );
-          addFailedMessage(
-            'Failed to send TX notification (no connected Central)',
-          );
-          return false;
-        }
-      }
-
-      console.log(
-        '[SAHA-BLE][CHAT] Error: No active BLE connection available to send message',
-      );
       addFailedMessage('No active BLE connection to send message');
       return false;
     },

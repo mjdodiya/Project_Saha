@@ -18,12 +18,41 @@ function log(message: string, details?: unknown) {
   console.log(`[SAHA-PERIPHERAL-JS] ${message}`, details);
 }
 
+export async function hasPeripheralPermissions(): Promise<boolean> {
+  if (Platform.OS !== "android") {
+    return true;
+  }
+
+  try {
+    if (Platform.Version >= 31) {
+      const hasAdvertise = await PermissionsAndroid.check(
+        PermissionsAndroid.PERMISSIONS.BLUETOOTH_ADVERTISE,
+      );
+      const hasConnect = await PermissionsAndroid.check(
+        PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT,
+      );
+      return hasAdvertise && hasConnect;
+    }
+
+    return await PermissionsAndroid.check(
+      PermissionsAndroid.PERMISSIONS.ACCESS_FINE_LOCATION,
+    );
+  } catch (error) {
+    log("Permission check error", error);
+    return false;
+  }
+}
+
 export async function requestPeripheralPermissions(): Promise<boolean> {
   if (Platform.OS !== "android") {
     return true;
   }
 
   try {
+    if (await hasPeripheralPermissions()) {
+      return true;
+    }
+
     if (Platform.Version >= 31) {
       const permissions = [
         PermissionsAndroid.PERMISSIONS.BLUETOOTH_ADVERTISE,

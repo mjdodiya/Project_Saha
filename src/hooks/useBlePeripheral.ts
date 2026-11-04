@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
-import { sahaBlePeripheral } from "@/ble/SahaBlePeripheral";
+import { sahaBackgroundService, requestNotificationPermission } from "@/ble/SahaBackgroundService";
+import {
+  sahaBlePeripheral,
+  requestPeripheralPermissions,
+} from "@/ble/SahaBlePeripheral";
 import type { PeripheralInfo, PeripheralStatus } from "@/ble/types";
 
 export function useBlePeripheral() {
@@ -27,7 +31,50 @@ export function useBlePeripheral() {
     }
   }, []);
 
-  const startPeripheral = useCallback(async () => {
+  const startPeripheral = useCallback(async (): Promise<PeripheralInfo> => {
+    if (!sahaBlePeripheral.isAvailable()) {
+      const unavailable: PeripheralInfo = {
+        status: "Unavailable",
+        nodeId: "N/A",
+        advertisingName: "SAHA-N/A",
+        errorMessage: "Native BLE peripheral module is unavailable",
+      };
+      setInfo(unavailable);
+      return unavailable;
+    }
+
+    // 1. Request Bluetooth runtime permissions first
+    const hasBtPerms = await requestPeripheralPermissions();
+    if (!hasBtPerms) {
+      let nodeId = "UNKNOWN";
+      try {
+        nodeId = await sahaBlePeripheral.getNodeId();
+      } catch {
+        // ignore
+      }
+      const deniedInfo: PeripheralInfo = {
+        status: "Advertising Failed",
+        nodeId,
+        advertisingName: `SAHA-${nodeId}`,
+        errorMessage: "Bluetooth advertising permission denied",
+      };
+      setInfo(deniedInfo);
+      return deniedInfo;
+    }
+
+    // 2. Request POST_NOTIFICATIONS on Android 13+ (denial must not block BLE)
+    await requestNotificationPermission();
+
+    // 3. Start native foreground service (now guaranteed to have Bluetooth permissions)
+    const serviceStarted = await sahaBackgroundService.startBackgroundService();
+    if (!serviceStarted) {
+      setInfo((prev) => ({
+        ...prev,
+        errorMessage: "Background service failed to start",
+      }));
+    }
+
+    // 4. Start Peripheral GATT server and advertising
     const result = await sahaBlePeripheral.startPeripheral();
     setInfo(result);
     return result;
@@ -87,9 +134,29 @@ export function useBlePeripheral() {
         "Advertising Pending",
       ].includes(currentStatus.status);
       if (!peripheralActiveOrStarting) {
-        const result = await sahaBlePeripheral.startPeripheral();
+        const result = await startPeripheral();
         if (isMounted) {
           setInfo(result);
+        }
+      } else {
+        // Peripheral is already active/starting; ensure Bluetooth permissions before starting foreground service
+        const hasBtPerms = await requestPeripheralPermissions();
+        if (!hasBtPerms) {
+          if (isMounted) {
+            setInfo((prev) => ({
+              ...prev,
+              errorMessage: "Bluetooth permissions denied; background service disabled",
+            }));
+          }
+        } else {
+          await requestNotificationPermission();
+          const started = await sahaBackgroundService.startBackgroundService();
+          if (!started && isMounted) {
+            setInfo((prev) => ({
+              ...prev,
+              errorMessage: prev.errorMessage ?? "Failed to start background BLE service",
+            }));
+          }
         }
       }
     }

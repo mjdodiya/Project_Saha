@@ -1,6 +1,7 @@
 import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
 import { useEffect, useState } from 'react';
 
+import { sahaBackgroundService } from '@/ble/SahaBackgroundService';
 import {
   ConversationDesign,
   MessagesDesign,
@@ -13,9 +14,12 @@ export default function ChatScreen() {
   const params = useLocalSearchParams<{
     deviceId?: string;
     deviceName?: string;
+    conversationId?: string;
+    peerNodeId?: string;
+    deviceAddress?: string;
   }>();
-  const targetDeviceId = params.deviceId ?? null;
-  const targetDeviceName = params.deviceName ?? null;
+  const targetDeviceId = params.deviceAddress ?? params.deviceId ?? params.conversationId ?? null;
+  const targetDeviceName = params.deviceName ?? params.peerNodeId ?? null;
   const { scanner, peripheral, chat, connectToPeer } = useBleContext();
   const { devices } = scanner;
   const { nodeId: myNodeId } = peripheral;
@@ -35,6 +39,17 @@ export default function ChatScreen() {
   }, [targetDeviceId, targetDeviceName, connectToPeer]);
   const [inputText, setInputText] = useState('');
   const [isSending, setIsSending] = useState(false);
+  const [storedConversations, setStoredConversations] = useState<
+    Array<{ conversationId: string; preview: string; timestamp: number }>
+  >([]);
+
+  useEffect(() => {
+    if (!targetDeviceId && sahaBackgroundService.isAvailable()) {
+      void sahaBackgroundService.getAllStoredConversations().then((list) => {
+        setStoredConversations(list);
+      });
+    }
+  }, [targetDeviceId]);
 
   const displayName = peerIdentity
     ? `Node ${peerIdentity}`
@@ -53,15 +68,27 @@ export default function ChatScreen() {
   };
 
   if (!targetDeviceId) {
-    const conversations: ConversationPreview[] = devices.map((device) => {
+    const knownIds = new Set<string>();
+    const conversations: ConversationPreview[] = [];
+
+    devices.forEach((device) => {
+      knownIds.add(device.id);
+      const stored = storedConversations.find(
+        (c) => c.conversationId === device.id,
+      );
       const deviceMessage = messages.find((message) =>
         message.senderId.includes(device.id.slice(-4)),
       );
-      return {
+      conversations.push({
         id: device.id,
         name: device.name ?? (device.isSahaDevice ? 'SAHA Node' : 'BLE Device'),
-        preview: deviceMessage?.text ?? 'Start a conversation',
-        time: deviceMessage ? formatTime(deviceMessage.timestamp) : 'now',
+        preview:
+          deviceMessage?.text ?? stored?.preview ?? 'Start a conversation',
+        time: deviceMessage
+          ? formatTime(deviceMessage.timestamp)
+          : stored
+            ? formatTime(stored.timestamp)
+            : 'now',
         isActive: device.isSahaDevice,
         onPress: () =>
           router.push({
@@ -73,7 +100,31 @@ export default function ChatScreen() {
                 (device.isSahaDevice ? 'SAHA Node' : 'BLE Device'),
             },
           }),
-      };
+      });
+    });
+
+    storedConversations.forEach((conv) => {
+      if (!knownIds.has(conv.conversationId)) {
+        conversations.push({
+          id: conv.conversationId,
+          name: conv.conversationId.startsWith('SAHA-')
+            ? conv.conversationId
+            : `Node ${conv.conversationId}`,
+          preview: conv.preview,
+          time: formatTime(conv.timestamp),
+          isActive: false,
+          onPress: () =>
+            router.push({
+              pathname: '/chat',
+              params: {
+                deviceId: conv.conversationId,
+                deviceName: conv.conversationId.startsWith('SAHA-')
+                  ? conv.conversationId
+                  : `Node ${conv.conversationId}`,
+              },
+            }),
+        });
+      }
     });
 
     return (

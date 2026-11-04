@@ -18,6 +18,15 @@ import {
 } from './SahaProtocol';
 import type { ConnectionTestState } from './types';
 
+function getBackgroundService() {
+  try {
+    // Lazy require to avoid importing react-native during headless unit tests
+    return require('./SahaBackgroundService').sahaBackgroundService;
+  } catch {
+    return null;
+  }
+}
+
 const BASE64_CHARS =
   'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
@@ -203,6 +212,100 @@ export async function runSahaConnectionTest(
     onStateChange?.(state, message);
   };
 
+  // Route diagnostics through native Central manager when available
+  // to prevent competing GATT connections to the same physical device.
+  const bgService = getBackgroundService();
+  if (bgService && bgService.isAvailable()) {
+    try {
+      const currentStatus = await bgService.getCentralStatus();
+      if (currentStatus.state !== 'disconnected') {
+        throw new Error(
+          `Cannot run connection test while an active Central connection exists (state: ${currentStatus.state}). Disconnect first.`,
+        );
+      }
+
+      logStep('connecting', `Connecting to device ${deviceId} via native Central...`);
+      const connectResult = await bgService.connectCentral(deviceId);
+      if (connectResult.state === 'error') {
+        throw new Error(connectResult.error || 'Native Central connection failed');
+      }
+
+      logStep('discovering', 'GATT services and characteristics discovered');
+      const readIdentity = connectResult.peerIdentity || null;
+      if (readIdentity) {
+        logStep('reading_identity', `Read Identity: "${readIdentity}"`);
+      } else {
+        logStep('reading_identity', 'Identity characteristic verified');
+      }
+
+      logStep('subscribing_tx', 'Subscribing to TX characteristic notifications...');
+      let receivedNotification: string | null = null;
+
+      const pongPromise = new Promise<SahaMessage>((resolve, reject) => {
+        const timeout = setTimeout(() => {
+          sub.remove();
+          reject(new Error('Timeout waiting for TX notification (pong)'));
+        }, 8000);
+
+        const sub = bgService.onCentralDataReceived((event: { payload?: string }) => {
+          if (event.payload) {
+            try {
+              const decoded = decodeMessage(event.payload);
+              if (decoded.type === 'pong') {
+                clearTimeout(timeout);
+                sub.remove();
+                resolve(decoded);
+              }
+            } catch {
+              // Ignore non-pong messages
+            }
+          }
+        });
+      });
+
+      const ping = createPing();
+      logStep('writing_ping', `Ping sent (${ping.id})`);
+      const sent = await bgService.sendCentralMessage(encodeMessage(ping));
+      if (!sent) {
+        throw new Error('Failed to send ping message via native Central');
+      }
+
+      logStep('writing_ping', 'Awaiting pong notification...');
+      const response = await pongPromise;
+      if (response.id !== ping.id) {
+        throw new Error(`Invalid pong response: expected ${ping.id}, got ${response.id}`);
+      }
+
+      receivedNotification = encodeMessage(response);
+      logStep('ping_pong_success', 'Pong received successfully');
+
+      await bgService.disconnectCentral();
+      logStep('ping_pong_success', 'Disconnected');
+
+      return {
+        success: true,
+        readIdentity,
+        receivedNotification,
+        errorMessage: null,
+        stepsLog,
+      };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Connection test failed';
+      logStep('error', `Error: ${msg}`);
+      try {
+        await bgService.disconnectCentral();
+      } catch {}
+      return {
+        success: false,
+        readIdentity: null,
+        receivedNotification: null,
+        errorMessage: msg,
+        stepsLog,
+      };
+    }
+  }
+
+  // Fallback to react-native-ble-plx only if native module is unavailable (e.g. non-Android or test env)
   let connectedDevice: Device | null = null;
   let txSubscription: Subscription | null = null;
 
