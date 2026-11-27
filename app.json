@@ -43,6 +43,12 @@
       "expo-router",
       "expo-dev-client",
       [
+        "expo-secure-store",
+        {
+          "configureAndroidBackup": true
+        }
+      ],
+      [
         "expo-location",
         {
           "locationWhenInUsePermission": "Allow SAHA to show this device's live location."
