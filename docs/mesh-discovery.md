@@ -88,6 +88,8 @@ The `features/protocol-core` branch adds a transport-independent security layer:
 - The private-message protocol performs a two-way, encrypted name check before sending a message. It rejects blank names, mismatches, malformed records, and messages over 4096 UTF-8 bytes.
 - `SecureMeshProtocol` accepts injected libp2p transport factories. The in-memory transport is for tests only; this layer does not implement or claim to implement the missing Android BLE peripheral.
 
+Metro maps libp2p's thin-waist address helper to its browser-safe implementation on Android because the package's React Native mapping imports Node's unavailable `node:os` module.
+
 Expo SecureStore encrypts values using Android Keystore-backed storage and the iOS Keychain. The identity key is configured as available only while unlocked and device-only on iOS. Android uninstall removes the key; iOS Keychain data may persist across reinstalls with the same bundle ID, but the app must not rely on that behavior. Loss of the private key creates a new identity.
 
 This is a protocol core, not yet the app's active chat path. The current chat hook and legacy 16-bit mesh routing packets have not been migrated to Noise; do not describe the app as end-to-end encrypted until those paths are replaced and the Android BLE transport is integrated and independently reviewed. Noise protects message contents and authenticates trusted peers, but it does not prevent radio-level denial of service or hide all traffic metadata.
