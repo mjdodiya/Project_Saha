@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 import { BleScanner } from "@/ble/BleScanner";
 import type {
@@ -15,10 +15,8 @@ export function useBleScanner() {
   const [totalDeviceCount, setTotalDeviceCount] = useState(0);
   const [errorMessage, setErrorMessage] = useState("");
 
-  const scannerRef = useRef<BleScanner | null>(null);
-
-  if (!scannerRef.current) {
-    scannerRef.current = new BleScanner({
+  const [scanner] = useState(() => {
+    return new BleScanner({
       onBluetoothStateChange: setBluetoothState,
       onStatusChange: setStatus,
       onDevicesChange: (result) => {
@@ -27,24 +25,23 @@ export function useBleScanner() {
       },
       onError: setErrorMessage,
     });
-  }
+  });
 
   useEffect(() => {
-    const scanner = scannerRef.current;
     scanner?.listenForState();
 
     return () => {
       scanner?.cleanup();
     };
-  }, []);
+  }, [scanner]);
 
   const startScan = useCallback(() => {
-    void scannerRef.current?.startScan();
-  }, []);
+    void scanner.startScan();
+  }, [scanner]);
 
   const stopScan = useCallback(() => {
-    void scannerRef.current?.stopScan();
-  }, []);
+    void scanner.stopScan();
+  }, [scanner]);
 
   return {
     bluetoothState,

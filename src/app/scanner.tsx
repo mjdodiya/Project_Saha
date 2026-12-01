@@ -1,5 +1,5 @@
 import { Stack, useRouter } from "expo-router";
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   ActivityIndicator,
   Animated,
@@ -99,7 +99,6 @@ export default function ScannerScreen() {
   useEffect(() => {
     let interval: ReturnType<typeof setInterval> | null = null;
     if (isScanning) {
-      setScanSeconds(0);
       interval = setInterval(() => {
         setScanSeconds((prev) => prev + 1);
       }, 1000);
@@ -267,9 +266,9 @@ function RadarView({
   devices: DiscoveredDevice[];
   onSelectDevice: (device: DiscoveredDevice) => void;
 }) {
-  const waveAnim1 = useRef(new Animated.Value(0)).current;
-  const waveAnim2 = useRef(new Animated.Value(0)).current;
-  const rotateAnim = useRef(new Animated.Value(0)).current;
+  const [waveAnim1] = useState(() => new Animated.Value(0));
+  const [waveAnim2] = useState(() => new Animated.Value(0));
+  const [rotateAnim] = useState(() => new Animated.Value(0));
 
   useEffect(() => {
     let waveLoop: Animated.CompositeAnimation | null = null;

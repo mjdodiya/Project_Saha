@@ -15,6 +15,7 @@ export function useBleChat(targetDeviceId?: string | null, targetDeviceName?: st
 
   const connectedDeviceRef = useRef<Device | null>(null);
   const txSubscriptionRef = useRef<Subscription | null>(null);
+  const peerIdentityRef = useRef<string | null>(null);
 
   // Helper to add a message to chat history state with debugging log
   const addMessage = useCallback((text: string, isSelf: boolean, senderLabel?: string) => {
@@ -85,6 +86,7 @@ export function useBleChat(targetDeviceId?: string | null, targetDeviceName?: st
         if (identityChar.value) {
           const identity = decodeBase64(identityChar.value);
           console.log(`[SAHA-BLE][CENTRAL] Read identity from peer: "${identity}"`);
+          peerIdentityRef.current = identity;
           setPeerIdentity(identity);
         }
       } catch (readErr) {
@@ -105,7 +107,11 @@ export function useBleChat(targetDeviceId?: string | null, targetDeviceName?: st
             console.log("[SAHA-BLE][CENTRAL][TX] Received raw TX notification value (Base64):", characteristic.value);
             const decodedText = decodeBase64(characteristic.value);
             console.log("[SAHA-BLE][CENTRAL][TX] Decoded notification text message:", decodedText);
-            addMessage(decodedText, false, peerIdentity || targetDeviceName || "Peripheral Node");
+            addMessage(
+              decodedText,
+              false,
+              peerIdentityRef.current || targetDeviceName || "Peripheral Node",
+            );
           }
         },
       );
@@ -119,7 +125,7 @@ export function useBleChat(targetDeviceId?: string | null, targetDeviceName?: st
       setErrorMessage(msg);
       setConnectionState("error");
     }
-  }, [addMessage, peerIdentity, targetDeviceName]);
+  }, [addMessage, targetDeviceName]);
 
   // Handle incoming Peripheral RX write data (Central -> Peripheral)
   useEffect(() => {
@@ -140,7 +146,7 @@ export function useBleChat(targetDeviceId?: string | null, targetDeviceName?: st
   // Connect to target device on mount if provided
   useEffect(() => {
     if (targetDeviceId) {
-      void connectToPeer(targetDeviceId);
+      void Promise.resolve().then(() => connectToPeer(targetDeviceId));
     }
 
     return () => {

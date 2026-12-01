@@ -6,55 +6,108 @@ import type { Characteristic, Device, Subscription } from "react-native-ble-plx"
 const BASE64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
 
 export function encodeBase64(input: string): string {
-  let output = "";
-  let i = 0;
-  while (i < input.length) {
-    const chr1 = input.charCodeAt(i++);
-    const chr2 = input.charCodeAt(i++);
-    const chr3 = input.charCodeAt(i++);
-
-    const enc1 = chr1 >> 2;
-    const enc2 = ((chr1 & 3) << 4) | (chr2 >> 4);
-    let enc3 = ((chr2 & 15) << 2) | (chr3 >> 6);
-    let enc4 = chr3 & 63;
-
-    if (isNaN(chr2)) {
-      enc3 = enc4 = 64;
-    } else if (isNaN(chr3)) {
-      enc4 = 64;
+  const bytes: number[] = [];
+  for (let i = 0; i < input.length; i++) {
+    let codePoint = input.charCodeAt(i);
+    if (codePoint >= 0xd800 && codePoint <= 0xdbff && i + 1 < input.length) {
+      const low = input.charCodeAt(++i);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        codePoint = 0x10000 + ((codePoint - 0xd800) << 10) + (low - 0xdc00);
+      }
     }
 
-    output =
-      output +
-      BASE64_CHARS.charAt(enc1) +
-      BASE64_CHARS.charAt(enc2) +
-      BASE64_CHARS.charAt(enc3) +
-      BASE64_CHARS.charAt(enc4);
+    if (codePoint <= 0x7f) {
+      bytes.push(codePoint);
+    } else if (codePoint <= 0x7ff) {
+      bytes.push(0xc0 | (codePoint >> 6), 0x80 | (codePoint & 0x3f));
+    } else if (codePoint <= 0xffff) {
+      bytes.push(
+        0xe0 | (codePoint >> 12),
+        0x80 | ((codePoint >> 6) & 0x3f),
+        0x80 | (codePoint & 0x3f),
+      );
+    } else {
+      bytes.push(
+        0xf0 | (codePoint >> 18),
+        0x80 | ((codePoint >> 12) & 0x3f),
+        0x80 | ((codePoint >> 6) & 0x3f),
+        0x80 | (codePoint & 0x3f),
+      );
+    }
+  }
+
+  let output = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const first = bytes[i];
+    const second = i + 1 < bytes.length ? bytes[i + 1] : 0;
+    const third = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    output += BASE64_CHARS.charAt(first >> 2);
+    output += BASE64_CHARS.charAt(((first & 3) << 4) | (second >> 4));
+    output += i + 1 < bytes.length
+      ? BASE64_CHARS.charAt(((second & 15) << 2) | (third >> 6))
+      : "=";
+    output += i + 2 < bytes.length
+      ? BASE64_CHARS.charAt(third & 63)
+      : "=";
   }
   return output;
 }
 
 export function decodeBase64(input: string): string {
-  let output = "";
-  let i = 0;
   const cleaned = input.replace(/[^A-Za-z0-9+/=]/g, "");
+  const bytes: number[] = [];
+  for (let i = 0; i < cleaned.length; i += 4) {
+    const enc1 = BASE64_CHARS.indexOf(cleaned.charAt(i));
+    const enc2 = BASE64_CHARS.indexOf(cleaned.charAt(i + 1));
+    const enc3 = cleaned.charAt(i + 2) === "="
+      ? 64
+      : BASE64_CHARS.indexOf(cleaned.charAt(i + 2));
+    const enc4 = cleaned.charAt(i + 3) === "="
+      ? 64
+      : BASE64_CHARS.indexOf(cleaned.charAt(i + 3));
 
-  while (i < cleaned.length) {
-    const enc1 = BASE64_CHARS.indexOf(cleaned.charAt(i++));
-    const enc2 = BASE64_CHARS.indexOf(cleaned.charAt(i++));
-    const enc3 = BASE64_CHARS.indexOf(cleaned.charAt(i++));
-    const enc4 = BASE64_CHARS.indexOf(cleaned.charAt(i++));
-
-    const chr1 = (enc1 << 2) | (enc2 >> 4);
-    const chr2 = ((enc2 & 15) << 4) | (enc3 >> 2);
-    const chr3 = ((enc3 & 3) << 6) | enc4;
-
-    output += String.fromCharCode(chr1);
+    if (enc1 < 0 || enc2 < 0) {
+      break;
+    }
+    bytes.push((enc1 << 2) | (enc2 >> 4));
     if (enc3 !== 64) {
-      output += String.fromCharCode(chr2);
+      bytes.push(((enc2 & 15) << 4) | (enc3 >> 2));
     }
     if (enc4 !== 64) {
-      output += String.fromCharCode(chr3);
+      bytes.push(((enc3 & 3) << 6) | enc4);
+    }
+  }
+
+  let output = "";
+  for (let i = 0; i < bytes.length;) {
+    const byte1 = bytes[i++];
+    if (byte1 <= 0x7f) {
+      output += String.fromCharCode(byte1);
+    } else if (byte1 >= 0xc2 && byte1 <= 0xdf) {
+      const byte2 = bytes[i++];
+      output += String.fromCharCode(((byte1 & 0x1f) << 6) | (byte2 & 0x3f));
+    } else if (byte1 >= 0xe0 && byte1 <= 0xef) {
+      const byte2 = bytes[i++];
+      const byte3 = bytes[i++];
+      output += String.fromCharCode(
+        ((byte1 & 0x0f) << 12) |
+        ((byte2 & 0x3f) << 6) |
+        (byte3 & 0x3f),
+      );
+    } else if (byte1 >= 0xf0 && byte1 <= 0xf4) {
+      const byte2 = bytes[i++];
+      const byte3 = bytes[i++];
+      const byte4 = bytes[i++];
+      const codePoint =
+        ((byte1 & 0x07) << 18) |
+        ((byte2 & 0x3f) << 12) |
+        ((byte3 & 0x3f) << 6) |
+        (byte4 & 0x3f);
+      const offset = codePoint - 0x10000;
+      output += String.fromCharCode(
+        0xd800 | (offset >> 10),
+        0xdc00 | (offset & 0x3ff),
+      );
     }
   }
   return output;

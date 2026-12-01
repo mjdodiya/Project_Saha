@@ -1,5 +1,5 @@
 import { NativeEventEmitter, NativeModules, PermissionsAndroid, Platform } from "react-native";
-import type { PeripheralInfo, PeripheralStatus } from "./types";
+import type { PeripheralInfo } from "./types";
 
 const { SahaBlePeripheral } = NativeModules;
 

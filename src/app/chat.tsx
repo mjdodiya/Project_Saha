@@ -32,7 +32,6 @@ export default function ChatScreen() {
     errorMessage,
     sendMessage,
     disconnect,
-    isConnected,
   } = useBleChat(targetDeviceId, targetDeviceName);
 
   const [inputText, setInputText] = useState("");
@@ -41,10 +40,12 @@ export default function ChatScreen() {
 
   const handleSend = async () => {
     if (!inputText.trim() || isSending) return;
-    const textToSend = inputText;
-    setInputText("");
+    const textToSend = inputText.trim();
     setIsSending(true);
-    await sendMessage(textToSend);
+    const sent = await sendMessage(textToSend);
+    if (sent) {
+      setInputText("");
+    }
     setIsSending(false);
   };
 

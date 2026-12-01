@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { sahaBlePeripheral } from "@/ble/SahaBlePeripheral";
-import type { PeripheralInfo, PeripheralStatus } from "@/ble/types";
+import type { PeripheralInfo } from "@/ble/types";
 
 export function useBlePeripheral() {
   const [info, setInfo] = useState<PeripheralInfo>({

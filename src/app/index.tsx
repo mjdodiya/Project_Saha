@@ -24,16 +24,6 @@ import type {
 import { useBleScanner } from "@/hooks/useBleScanner";
 import { useBlePeripheral } from "@/hooks/useBlePeripheral";
 
-type ActivityTone = "critical" | "warning" | "community";
-
-type NearbyActivity = {
-  id: string;
-  label: string;
-  title: string;
-  meta: string;
-  tone: ActivityTone;
-};
-
 export default function Index() {
   const router = useRouter();
   const { width } = useWindowDimensions();
@@ -46,8 +36,6 @@ export default function Index() {
     totalDeviceCount,
     errorMessage,
     isScanning,
-    startScan,
-    stopScan,
   } = useBleScanner();
 
   const {
@@ -597,11 +585,6 @@ function LocationContext() {
               setLocationError(null);
             }
           },
-          () => {
-            if (isMounted) {
-              setLocationError("Unable to update live location");
-            }
-          }
         );
 
         if (!isMounted) {
