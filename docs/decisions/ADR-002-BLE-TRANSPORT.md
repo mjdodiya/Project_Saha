@@ -1,6 +1,7 @@
 # ADR-002: Versioned framed GATT transport
 
-**Status:** Accepted for Phase 1  
+**Status:** Accepted for Phase 1
+
 **Date:** 2026-12-10
 
 ## Context
