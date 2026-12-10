@@ -97,6 +97,9 @@ Remote branches contain useful prior art but must not be merged wholesale:
 These branches also include divergent UI and broad historical changes. Reuse
 individual transport concepts only after interface and security review.
 
+See [REMOTE_BRANCH_AUDIT.md](REMOTE_BRANCH_AUDIT.md) for the branch-by-branch
+compatibility matrix and explicit reuse policy.
+
 ## Recommended implementation sequence
 
 1. Document and commit the target system/transport/security architecture.
